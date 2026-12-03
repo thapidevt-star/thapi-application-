@@ -1,0 +1,2195 @@
+openapi: 3.1.0
+
+info:
+  title: Thapi API
+  version: 1.0.0
+  description: |
+    Bill payments, wallets, virtual accounts and USD virtual cards for Nigeria.
+
+    ## Money
+
+    **Every monetary amount in this API is an integer in minor units** — kobo for NGN,
+    cents for USD. `15000` in an NGN field is one hundred and fifty naira. There are no
+    floating-point amounts anywhere, in either direction, because binary floating point
+    cannot represent `0.1` and a rounding error in a ledger is not a display bug.
+
+    Amounts appear in **two shapes**, and which one you get depends on the resource. This
+    is the single most common integration mistake against this API, so check the schema
+    before writing a parser:
+
+    - **Wallet balances** are objects: `{ "amount": 15000, "currency": "NGN" }`.
+    - **Transactions, quotes and cards** carry bare integers — `"amount": 15000` — with
+      the currency alongside them in a sibling `currency` field, once per object rather
+      than repeated on every figure.
+
+    Percentages are integer **basis points**: `150` is 1.5%.
+
+    ## The response envelope
+
+    Every response — success or failure — has the same outer shape, so a client has one
+    parsing path. `meta.requestId` is the identifier to quote in a support ticket; it
+    appears in every log line for that request.
+
+    A success is `{ success, message, data, meta }`; a failure is
+    `{ success, message, code, errors, meta }`. Note that a failure has **no `data` key at
+    all** rather than a null one, and a success has no `code`.
+
+    `204 No Content` is the one exception: `POST /auth/logout` returns an empty body.
+
+    ## Authentication
+
+    A successful register, login or refresh returns an RS256 access token (15 minutes) and
+    an opaque refresh token (30 days). Send the access token as `Authorization: Bearer
+    <token>`.
+
+    Two things are worth knowing before you build the refresh logic:
+
+    - **Refresh tokens rotate, and reuse is fatal to the whole family.** Presenting an
+      already-rotated token returns `TOKEN_REUSE_DETECTED` and revokes every session in
+      that family. Serialise refreshes behind a single-flight queue: four parallel 401s
+      that each present the same token will log the user out.
+    - **An access token is checked against a live session on every request**, so logout,
+      password change and admin force-logout take effect immediately rather than at the
+      end of the token's 15 minutes. A revoked session gives `SESSION_REVOKED`, not
+      `TOKEN_EXPIRED`.
+
+    Distinguish the 401 codes: `TOKEN_EXPIRED` means refresh and retry, `TOKEN_INVALID`
+    and `SESSION_REVOKED` mean send the user back to sign-in, and `UNAUTHENTICATED` means
+    no credential was supplied at all.
+
+    ## Idempotency
+
+    Every endpoint that moves money **requires** an `Idempotency-Key` header — it is not
+    optional, and omitting it is a `400 IDEMPOTENCY_KEY_REQUIRED` before anything moves.
+    Retry the *same* key on a network failure and the original outcome is replayed rather
+    than a second payment being made. A key is scoped to the caller and to the request
+    body — reusing a key with a different body is an error, not a silent replay.
+
+    ## Errors
+
+    HTTP status carries the class of failure; `code` carries the specific reason and is
+    the field to branch on. `errors[]` is populated for validation failures only, where
+    each entry names a `field` path such as `body.password`.
+
+    Note three deliberate behaviours a client must not misread:
+
+    - **A missing or foreign resource is `404`, never `403`.** Asking for another
+      customer's transaction returns not-found, because a `403` would confirm the id is
+      real.
+    - **`PENDING_PROVIDER` is not a failure.** Bill providers are eventually consistent.
+      A transaction in that state is being requeried on a schedule; show it as pending and
+      wait for the terminal state rather than telling the customer it failed.
+    - **Unknown keys in a request body are rejected**, not ignored. Sending a field this
+      API does not define is a `400 VALIDATION_ERROR` naming the offending key.
+
+    ## Rate limiting
+
+    Every response from a limited endpoint carries `RateLimit-Limit`,
+    `RateLimit-Remaining` and `RateLimit-Reset` (a Unix timestamp in seconds). A `429`
+    additionally carries `Retry-After` in seconds — honour it rather than backing off on
+    your own schedule.
+
+    Windows are **fixed, not sliding**: the counter resets wholesale at `RateLimit-Reset`.
+
+    The limits a client meets in normal use: login 10 per 15 min per IP, register 5/hour
+    per IP, refresh 60/hour per IP, quotes 120/min per user, money movement 30/min per
+    user, card reveals 10/hour per user, and a 300/min global ceiling.
+
+  contact:
+    name: Thapi Engineering
+
+servers:
+  - url: https://api.thapi.example.com
+    description: Production
+  - url: https://sandbox-api.thapi.example.com
+    description: Sandbox
+
+tags:
+  - name: Auth
+    description: Registration, login, tokens, password and PIN.
+  - name: Me
+    description: The authenticated customer's profile, wallets, history, limits and KYC.
+  - name: Bills
+    description: Airtime, data, electricity and cable.
+  - name: Deposits
+    description: Funding a wallet, and the customer's permanent virtual account.
+  - name: Withdrawals
+    description: Payouts to a Nigerian bank account.
+  - name: Cards
+    description: USD virtual cards.
+  - name: Webhooks
+    description: Provider callbacks. Not called by clients.
+  - name: Admin
+    description: |
+      The back office. Separate origin, separate tokens, separate permissions.
+
+      **Partially documented.** The customer surface below is complete and verified against
+      the router; the admin surface is not — roughly thirty-five mounted admin routes have
+      no entry here, chiefly under `/admin/fees`, `/admin/jobs`, `/admin/kyc`,
+      `/admin/pricing`, `/admin/providers`, `/admin/transactions` and `/admin/webhooks`.
+      Read `src/routes/admin/index.ts` for the authoritative list until they are written up.
+
+security:
+  - bearerAuth: []
+
+paths:
+  # -- Health ---------------------------------------------------------------
+
+  /health:
+    get:
+      tags: [Auth]
+      summary: Liveness
+      description: Is the process up. Does not touch the database.
+      security: []
+      responses:
+        '200':
+          description: The process is running.
+
+  /health/ready:
+    get:
+      tags: [Auth]
+      summary: Readiness
+      description: |
+        Is this instance able to serve traffic — database reachable, migrations applied.
+        This is the one a load balancer should poll.
+      security: []
+      responses:
+        '200': { description: Ready. }
+        '503': { description: Not ready; do not route traffic here. }
+
+  /health/deps:
+    get:
+      tags: [Auth]
+      summary: Dependency status
+      description: |
+        Per-dependency detail — database, mailer, provider circuit breakers. For an
+        operator dashboard, not for a load balancer: poll `/health/ready` for routing
+        decisions.
+
+        Like the other health endpoints, a `503` here still carries `success: true`. The
+        *request* succeeded; the answer is that something downstream is down. Switch on
+        `data.status`, not on `success`.
+      security: []
+      responses:
+        '200': { description: Every dependency is up or degraded but usable. }
+        '503': { description: At least one dependency is down. }
+
+  # -- Auth -----------------------------------------------------------------
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create an account
+      description: |
+        Creates the user and provisions their NGN wallet in a single transaction — an
+        account without a wallet is not a state this system permits to exist.
+
+        The password is checked for strength against the user's own name, email and phone,
+        not just against a common-password list: `AdaLovelace2024` is a weak password for
+        Ada Lovelace and a strong one for anyone else. A rejection comes back as a
+        `400 VALIDATION_ERROR` with an actionable message on `body.password` — surface that
+        message rather than a generic "password too weak".
+
+        The new account is `PENDING_VERIFICATION` at `TIER_0` with an NGN wallet already
+        provisioned, and the response carries a fully usable session.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/DeviceFingerprint'
+        - $ref: '#/components/parameters/DeviceName'
+        - $ref: '#/components/parameters/DevicePlatform'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, phone, firstName, lastName, password]
+              properties:
+                email: { type: string, format: email }
+                phone:
+                  type: string
+                  description: Nigerian mobile number, local or E.164.
+                  examples: ['08012345678', '+2348012345678']
+                firstName: { type: string, maxLength: 100 }
+                lastName: { type: string, maxLength: 100 }
+                password: { type: string, minLength: 12, maxLength: 256 }
+      responses:
+        '201':
+          description: Created, with a session.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/AuthSession' }
+        '409':
+          description: That email or phone is already registered.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Sign in
+      description: |
+        **The response never reveals whether an account exists.** Wrong password and
+        unknown identifier produce the same `401 INVALID_CREDENTIALS` and the same message,
+        and both paths do the same amount of work, so timing does not distinguish them
+        either.
+
+        After repeated failures the account locks with `423 ACCOUNT_LOCKED` and a
+        `retryAfterSeconds` in the error context. The lockout backs off exponentially, so
+        do not retry on a fixed schedule.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/DeviceFingerprint'
+        - $ref: '#/components/parameters/DeviceName'
+        - $ref: '#/components/parameters/DevicePlatform'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, password]
+              properties:
+                identifier:
+                  type: string
+                  minLength: 3
+                  maxLength: 320
+                  description: |
+                    Email **or** phone number — the server picks by looking for an `@`.
+                    A phone number is accepted in any of the local or E.164 forms.
+                  examples: ['ada@example.com', '08012345678', '+2348012345678']
+                password: { type: string, minLength: 1, maxLength: 256 }
+      responses:
+        '200':
+          description: Signed in.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/AuthSession' }
+        '401':
+          description: Those credentials are not valid. Says nothing about which part.
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Exchange a refresh token
+      description: |
+        Refresh tokens **rotate**: the old one is invalidated as the new one is issued.
+
+        If a token that has already been rotated is presented again, the entire token
+        family is revoked immediately — that pattern means the token was stolen, and the
+        legitimate holder having to sign in again is a far better outcome than an attacker
+        keeping a live session.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken:
+                  type: string
+                  minLength: 20
+                  maxLength: 512
+                  description: |
+                    The opaque token from the previous session response — 43 characters of
+                    URL-safe base64. This is **not** a JWT; do not try to decode it.
+      responses:
+        '200':
+          description: |
+            A new token pair. Both tokens change: store the new refresh token immediately,
+            because the one you just sent is now spent.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/AuthSession' }
+        '401':
+          description: |
+            Branch on `code`:
+
+            - `TOKEN_INVALID` — unknown token. Sign in again.
+            - `TOKEN_EXPIRED` — past its 30 days. Sign in again.
+            - `SESSION_REVOKED` — logged out, password changed, or the account was closed.
+            - `TOKEN_REUSE_DETECTED` — **this token was already rotated.** Every session in
+              the family has just been revoked. Clear stored credentials and sign in again;
+              do not retry, and treat it as a security event rather than a transient error.
+              If you see this in normal use, your client is refreshing concurrently and
+              needs a single-flight queue.
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: The current session's user
+      responses:
+        '200':
+          description: The signed-in user.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Profile' }
+        '401': { $ref: '#/components/responses/Unauthorised' }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: End this session
+      description: |
+        Revokes the session named by the presented access token. Returns
+        **`204 No Content`** — there is no envelope and no body to parse here.
+      responses:
+        '204': { description: Signed out. No body. }
+
+  /api/v1/auth/logout-all:
+    post:
+      tags: [Auth]
+      summary: End every session
+      description: What a customer should be told to do if they think their account is compromised.
+      responses:
+        '200':
+          description: All sessions revoked, including the one that made this call.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          revoked:
+                            type: integer
+                            description: How many sessions were ended.
+
+  /api/v1/auth/password:
+    post:
+      tags: [Auth]
+      summary: Change the password
+      description: |
+        Changing the password revokes **every** session, including the one making this
+        call. The access token you used is dead the moment this returns `200`; send the
+        customer to sign-in rather than trying to continue.
+
+        `data` is `null` on success for exactly that reason — there is no new session to
+        hand back.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: { type: string, minLength: 1, maxLength: 256 }
+                newPassword: { type: string, minLength: 12, maxLength: 256 }
+      responses:
+        '200':
+          description: Changed. Every session is now revoked.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { type: 'null' }
+        '400':
+          description: |
+            `VALIDATION_ERROR` — the new password is too short, or too easy to guess. The
+            actionable reason is on `errors[].field = body.password`.
+        '401': { description: '`INVALID_CREDENTIALS` — the current password is wrong.' }
+
+  /api/v1/auth/pin:
+    post:
+      tags: [Auth]
+      summary: Set or change the transaction PIN
+      description: |
+        A separate secret from the password, required on every money movement.
+
+        Five wrong attempts locks the PIN for thirty minutes. That lockout is the only
+        thing making a four-digit secret defensible — ten thousand candidates is nothing
+        to a script.
+
+        **The step-up here is the account password, not the previous PIN.** The same body
+        sets a first PIN and replaces an existing one; there is no `currentPin` field, and
+        sending one is a `400 VALIDATION_ERROR` for an unrecognised key. The reasoning is
+        that a momentarily unlocked phone should not be enough to set the key to every
+        money movement — the password is the thing the thief does not have.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pin, password]
+              properties:
+                pin: { type: string, pattern: '^\d{4,6}$' }
+                password:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                  description: The account password, re-entered to authorise this change.
+      responses:
+        '200':
+          description: Set. `data` is null.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { type: 'null' }
+        '401': { description: '`REAUTH_REQUIRED` — the password is wrong.' }
+        '423': { description: '`PIN_LOCKED` — locked after too many wrong attempts.' }
+
+  # -- Me -------------------------------------------------------------------
+
+  /api/v1/me/profile:
+    get:
+      tags: [Me]
+      summary: The customer's profile
+      responses:
+        '200':
+          description: An explicit whitelist. No hashes, no encrypted fields, no PII.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Profile' }
+    patch:
+      tags: [Me]
+      summary: Store date of birth and address
+      description: |
+        Both are encrypted at rest with AES-256-GCM. Neither is returned by `GET /profile`
+        — the app already has what it collected, and every read is another place it leaks.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dateOfBirth: { type: string, format: date, examples: ['1990-01-01'] }
+                address: { type: string, maxLength: 500 }
+      responses:
+        '200': { description: Saved. }
+
+  /api/v1/me/wallets:
+    get:
+      tags: [Me]
+      summary: List wallets
+      responses:
+        '200':
+          description: One per currency.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          wallets:
+                            type: array
+                            items: { $ref: '#/components/schemas/Wallet' }
+
+  /api/v1/me/wallets/{currency}:
+    get:
+      tags: [Me]
+      summary: One wallet
+      parameters:
+        - name: currency
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/Currency' }
+      responses:
+        '200':
+          description: The wallet.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Wallet' }
+
+  /api/v1/me/transactions:
+    get:
+      tags: [Me]
+      summary: Transaction history
+      description: Cursor-paginated, newest first. Scoped to the token; there is no user id to pass.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/TransactionStatus' }
+        - name: type
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: A page of transactions.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          transactions:
+                            type: array
+                            items: { $ref: '#/components/schemas/Transaction' }
+                          nextCursor: { type: [string, 'null'] }
+
+  /api/v1/me/transactions/{transactionId}:
+    get:
+      tags: [Me]
+      summary: One transaction
+      parameters:
+        - name: transactionId
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ObjectId' }
+      responses:
+        '200':
+          description: The transaction.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Transaction' }
+        '404':
+          description: |
+            No such transaction **or** it belongs to someone else — the two are
+            deliberately indistinguishable.
+
+  /api/v1/me/limits:
+    get:
+      tags: [Me]
+      summary: Spending limits and headroom
+      description: |
+        Limits are keyed by KYC tier. Daily and monthly windows roll over at midnight
+        **Africa/Lagos**, not UTC.
+      parameters:
+        - name: currency
+          in: query
+          schema: { $ref: '#/components/schemas/Currency' }
+      responses:
+        '200':
+          description: What is left today and this month.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/LimitUsage' }
+
+  /api/v1/me/kyc:
+    get:
+      tags: [Me]
+      summary: KYC status
+      description: |
+        `tier` is the tier actually held right now. `submissions` is the history of
+        attempts — a `PENDING_REVIEW` entry for a higher `targetTier` does **not** mean the
+        customer has that tier yet. Gate features on `tier` alone.
+      responses:
+        '200':
+          description: Current tier and any submission in flight.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [tier, submissions]
+                        properties:
+                          tier: { type: string, enum: [TIER_0, TIER_1, TIER_2, TIER_3] }
+                          submissions:
+                            type: array
+                            items:
+                              type: object
+                              required: [targetTier, status, submittedAt, rejectionReason]
+                              properties:
+                                targetTier: { type: string, enum: [TIER_1, TIER_2, TIER_3] }
+                                status:
+                                  type: string
+                                  enum: [NOT_STARTED, PENDING_REVIEW, APPROVED, REJECTED]
+                                submittedAt: { type: [string, 'null'], format: date-time }
+                                rejectionReason:
+                                  type: [string, 'null']
+                                  description: Populated on `REJECTED`. Safe to show the customer.
+
+  /api/v1/me/kyc/bvn:
+    post:
+      tags: [Me]
+      summary: Verify a BVN and allocate a virtual account
+      description: |
+        Synchronous, not queued: the BVN is sent to Flutterwave, which checks it against
+        NIBSS and allocates the customer's permanent virtual account in the same request.
+        One call, one answer, typically a couple of seconds — there is no reviewer and no
+        `PENDING_REVIEW` state for Tier 1.
+
+        The account number comes back in `data.virtualAccount` on a `200`.
+        `virtualAccount.status` can still be `PENDING` for a few seconds — the BVN passed
+        and the customer is already Tier 1, but Flutterwave has not finished handing back a
+        number yet. Poll `GET /api/v1/deposits/account` rather than resubmitting the BVN.
+
+        One BVN maps to one account, checked against a blind index rather than a plaintext
+        comparison — so duplicates are detectable without the database holding every
+        customer's BVN in a searchable form. The BVN itself is never returned by any
+        endpoint, in any form.
+
+        Rate limited to five an hour. Unlimited attempts would make this a BVN validity
+        oracle.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bvn]
+              properties:
+                bvn: { type: string, pattern: '^\d{11}$' }
+      responses:
+        '200':
+          description: NIBSS accepted the BVN. The customer is Tier 1.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [kycTier, kycStatus, virtualAccount]
+                        properties:
+                          kycTier: { type: string, const: TIER_1 }
+                          kycStatus: { type: string, const: APPROVED }
+                          virtualAccount: { $ref: '#/components/schemas/VirtualAccount' }
+        '422':
+          description: >-
+            `BVN_VERIFICATION_FAILED` — NIBSS refused it: wrong number, or the name and
+            date of birth on the account do not match the bank's record. Do not auto-retry
+            the same value.
+        '409': { description: '`CONFLICT` — that BVN is already linked to another account.' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502':
+          description: >-
+            `PROVIDER_ERROR` / `PROVIDER_TIMEOUT` / `PROVIDER_CIRCUIT_OPEN` — Flutterwave
+            is unwell. This says nothing about the BVN itself; safe to retry.
+        '503':
+          description: '`PROVIDER_UNCONFIGURED` — provider keys missing in this environment.'
+
+  /api/v1/me/kyc/tier2:
+    post:
+      tags: [Me]
+      summary: Submit NIN and documents for Tier 2
+      description: |
+        Requires Tier 1. Always lands in review — there is no automated path to Tier 2,
+        because document forgery is exactly what an automated check optimises against.
+
+        Files are uploaded to object storage separately; only the storage key is sent here.
+        The image never touches this database.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [nin, documents]
+              properties:
+                nin: { type: string, pattern: '^\d{11}$' }
+                documents:
+                  type: array
+                  minItems: 1
+                  maxItems: 5
+                  items:
+                    type: object
+                    required: [type, storageKey]
+                    properties:
+                      type:
+                        type: string
+                        description: |
+                          Note the spellings: `DRIVERS_LICENCE` is the British form, and a
+                          passport is `INTERNATIONAL_PASSPORT`, not `PASSPORT`. Anything
+                          else is a `VALIDATION_ERROR`.
+                        enum:
+                          - NIN_SLIP
+                          - DRIVERS_LICENCE
+                          - VOTERS_CARD
+                          - INTERNATIONAL_PASSPORT
+                          - UTILITY_BILL
+                          - SELFIE
+                      storageKey: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        '202':
+          description: Submitted for review.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          status: { type: string, const: PENDING_REVIEW }
+        '403': { description: '`KYC_TIER_INSUFFICIENT` — Tier 1 is required first.' }
+
+  # -- Bills ----------------------------------------------------------------
+
+  # NOTE: there is deliberately no `GET /api/v1/bills/services` here. An earlier draft of
+  # this document listed one; the router has never mounted it. A service id reaches the app
+  # through the admin catalogue, not through a customer-facing list endpoint.
+
+  /api/v1/bills/services/{serviceId}/variations:
+    get:
+      tags: [Bills]
+      summary: List a service's plans
+      parameters:
+        - name: serviceId
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ObjectId' }
+      responses:
+        '200':
+          description: |
+            Published plans with their **selling price only**. The cost we pay the provider
+            is internal and never appears in a customer-facing response.
+
+  /api/v1/bills/verify:
+    post:
+      tags: [Bills]
+      summary: Verify a meter or smartcard number
+      description: |
+        Always call this before an electricity or cable payment and show the customer the
+        returned name. Paying the wrong meter is effectively irreversible: the value lands
+        on a stranger's account and no amount of support unwinds it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [serviceId, beneficiary]
+              properties:
+                serviceId: { $ref: '#/components/schemas/ObjectId' }
+                beneficiary:
+                  type: string
+                  minLength: 3
+                  maxLength: 64
+                  description: The meter or smartcard number.
+                variant:
+                  type: string
+                  enum: [prepaid, postpaid]
+                  description: Required for electricity — prepaid and postpaid verify differently.
+      responses:
+        '200':
+          description: |
+            **Always `200`, even when the number is not recognised.** The lookup ran; the
+            answer is in `data.valid`. Check that boolean rather than the status code —
+            there is no `422` on this endpoint.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [valid, name, details]
+                        properties:
+                          valid: { type: boolean }
+                          name:
+                            type: [string, 'null']
+                            description: The registered account holder. Show this before paying.
+                          details:
+                            type: object
+                            additionalProperties: true
+                            description: |
+                              Whatever else the biller returned — outstanding balance, tariff,
+                              address. Shape varies by biller; treat every key as optional.
+        '503':
+          description: '`SERVICE_IN_MAINTENANCE` — this biller is disabled right now.'
+
+  /api/v1/bills/quotes:
+    post:
+      tags: [Bills]
+      summary: Price a payment
+      description: |
+        Returns a **binding, short-lived quote**: the exact total, itemised by amount and
+        fee. Present `totalDebit` to the customer and pass the quote's `reference` back as
+        `quoteReference` on `/pay`, so the price they agreed to is the price they are
+        charged even if pricing changes in between.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [txType, beneficiary]
+              description: |
+                Supply **exactly one** of `variationId` or `amount` — never both, never
+                neither. A catalogued plan's price is ours to set, so sending an amount
+                alongside it is rejected rather than silently resolved.
+              properties:
+                txType:
+                  type: string
+                  enum: [BILL_AIRTIME, BILL_DATA, BILL_ELECTRICITY, BILL_CABLE]
+                serviceId:
+                  allOf: [{ $ref: '#/components/schemas/ObjectId' }]
+                  description: Required when quoting by `amount`.
+                variationId:
+                  allOf: [{ $ref: '#/components/schemas/ObjectId' }]
+                  description: A catalogued plan, from `/bills/services/{serviceId}/variations`.
+                amount:
+                  type: integer
+                  minimum: 1
+                  description: |
+                    Minor units. For variable-amount services (airtime, electricity).
+                    Mutually exclusive with `variationId`.
+                beneficiary:
+                  type: string
+                  minLength: 3
+                  maxLength: 64
+                  description: Phone number, meter number or smartcard number.
+                beneficiaryName: { type: string, maxLength: 200 }
+                variant:
+                  type: string
+                  enum: [prepaid, postpaid, renew, change]
+                  description: Electricity uses prepaid/postpaid; cable uses renew/change.
+      responses:
+        '201':
+          description: A quote.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Quote' }
+
+  /api/v1/bills/pay:
+    post:
+      tags: [Bills]
+      summary: Pay a bill
+      description: |
+        Reserves the funds, calls the provider, then settles — three steps, with the
+        provider call deliberately outside any database transaction so a slow biller cannot
+        hold a write lock open.
+
+        **A `PENDING_PROVIDER` result is a normal outcome, not an error.** The transaction
+        is requeried on a schedule and will resolve. Do not tell the customer it failed and
+        do not retry the payment; poll the transaction instead.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quoteReference, pin]
+              properties:
+                quoteReference:
+                  type: string
+                  minLength: 20
+                  maxLength: 128
+                  description: |
+                    The `reference` string from `POST /bills/quotes`. This is **not** an
+                    ObjectId and the field is not called `quoteId`.
+                pin: { type: string, pattern: '^\d{4,6}$' }
+                variant:
+                  type: string
+                  enum: [prepaid, postpaid, renew, change]
+      responses:
+        '201':
+          description: Settled, or accepted and pending at the provider.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [transaction, token]
+                        description: |
+                          The transaction is nested under `transaction` — the response data
+                          is not a bare transaction object.
+                        properties:
+                          transaction: { $ref: '#/components/schemas/Transaction' }
+                          token:
+                            type: [string, 'null']
+                            description: |
+                              A prepaid electricity token when the biller returned one, else
+                              null. Show it prominently and keep it on the receipt: for a
+                              prepaid meter this token *is* the thing the customer bought.
+        '400': { description: '`IDEMPOTENCY_KEY_REQUIRED` — the header is mandatory here.' }
+        '402': { description: '`INSUFFICIENT_BALANCE` — not enough available balance.' }
+        '403':
+          description: |
+            `PIN_INVALID`, `EMAIL_NOT_VERIFIED`, `ACCOUNT_FROZEN` or
+            `KYC_TIER_INSUFFICIENT` — switch on `code`, not on the status.
+        '409':
+          description: '`QUOTE_EXPIRED`, `QUOTE_ALREADY_USED` or `LIMIT_EXCEEDED`.'
+        '423': { description: '`PIN_LOCKED` — too many wrong PINs.' }
+
+  # -- Deposits -------------------------------------------------------------
+
+  /api/v1/deposits/account:
+    get:
+      tags: [Deposits]
+      summary: The customer's permanent virtual account
+      description: |
+        Transfers to it credit the wallet automatically.
+
+        When no account has been issued yet this is **`200` with `data: null`**, not a
+        `404` — the request succeeded and the answer is "none". Check for null; do not
+        branch on the status code.
+      responses:
+        '200':
+          description: 'The account, or `data: null` when none has been issued.'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        oneOf:
+                          - $ref: '#/components/schemas/VirtualAccount'
+                          - type: 'null'
+    post:
+      tags: [Deposits]
+      summary: Retry allocating a virtual account
+      description: |
+        The **retry** path, not the first-time path — `POST /api/v1/me/kyc/bvn` already
+        allocates the account as part of BVN verification. Use this only when
+        `GET /api/v1/deposits/account` still shows `null` or `PENDING` for a customer who
+        is already Tier 1, which is rare. Takes no BVN. Three an hour.
+      responses:
+        '201':
+          description: Issued, or accepted with allocation still pending.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/VirtualAccount' }
+        '403':
+          description: >-
+            `KYC_REQUIRED` — the customer has not verified a BVN yet. Send them to the BVN
+            screen, not an error toast.
+
+  /api/v1/deposits/topup:
+    post:
+      tags: [Deposits]
+      summary: Start a hosted-checkout top-up
+      description: |
+        No BVN or minimum tier required — this is the deposit path open to Tier 0. The
+        customer picks their own payment method (card, bank transfer, USSD, whatever is
+        enabled) on Flutterwave's hosted page; the app never collects card details and
+        never restricts the method.
+
+        Open `checkoutUrl` in a browser tab or webview. Flutterwave redirects back to the
+        app's configured return page (`DEPOSIT_REDIRECT_URL`) once the customer finishes.
+        `POST /api/v1/deposits/topup/confirm` with the returned `reference` for an
+        immediate answer, rather than waiting on the webhook alone.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties:
+                amount: { type: integer, minimum: 1, description: 'Minor units (kobo).' }
+      responses:
+        '201':
+          description: Checkout session started.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/TopupSession' }
+        '502':
+          description: '`PROVIDER_ERROR` — Flutterwave could not start the payment. Retry with a new idempotency key.'
+
+  /api/v1/deposits/topup/confirm:
+    post:
+      tags: [Deposits]
+      summary: Ask whether a top-up has landed
+      description: |
+        Safe to call more than once — no Idempotency-Key. Resolves to the same underlying
+        credit as the webhook, applied exactly once either way, so double crediting is not
+        possible.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reference]
+              properties:
+                reference: { type: string, description: 'The `reference` from POST /deposits/topup.' }
+      responses:
+        '200':
+          description: Whether the wallet has been credited yet.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/TopupConfirmResult' }
+        '404':
+          description: The reference does not exist, or belongs to another customer.
+
+  # -- Withdrawals ----------------------------------------------------------
+
+  /api/v1/withdrawals/banks:
+    get:
+      tags: [Withdrawals]
+      summary: List banks
+      responses:
+        '200': { description: Bank names and codes. }
+
+  /api/v1/withdrawals/resolve:
+    post:
+      tags: [Withdrawals]
+      summary: Resolve an account number to a name
+      description: |
+        Always call this and show the customer the name before transferring. A bank
+        transfer to the wrong account is not recoverable through this API.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accountNumber, bankCode]
+              properties:
+                accountNumber: { type: string, pattern: '^\d{10}$' }
+                bankCode: { type: string }
+      responses:
+        '200': { description: The account name. }
+        '422': { description: The bank does not recognise that account. }
+
+  /api/v1/withdrawals/quotes:
+    post:
+      tags: [Withdrawals]
+      summary: Price a withdrawal
+      description: |
+        The withdrawal fee is charged **on top**: `amount` is what the beneficiary
+        receives and `totalDebit` is what leaves the wallet. Quote the customer
+        `totalDebit`.
+
+        The returned `reference` is single-use and expires — see `expiresInSeconds`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties:
+                amount:
+                  type: integer
+                  minimum: 1
+                  description: Minor units (kobo). The amount the beneficiary receives.
+      responses:
+        '201':
+          description: Quote issued.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Quote' }
+
+  /api/v1/withdrawals:
+    post:
+      tags: [Withdrawals]
+      summary: Withdraw to a bank account
+      description: |
+        Quote first: this endpoint takes a `quoteReference` from `POST /withdrawals/quotes`
+        and carries **no amount of its own**. The amount is whatever the quote fixed.
+
+        The full amount including the fee is held before the transfer is initiated. If the
+        bank rejects it, the hold is released **in full, fee included** — a failed transfer
+        costs the customer nothing.
+
+        The beneficiary is re-resolved server-side before anything is reserved, so a typo
+        costs nothing. The resolved name comes back as `accountName`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quoteReference, pin, bankCode, accountNumber]
+              properties:
+                quoteReference:
+                  type: string
+                  minLength: 20
+                  maxLength: 128
+                  description: The `reference` from `POST /withdrawals/quotes`.
+                pin: { type: string, pattern: '^\d{4,6}$' }
+                bankCode: { type: string, minLength: 2, maxLength: 10 }
+                accountNumber: { type: string, pattern: '^\d{10}$' }
+      responses:
+        '201':
+          description: Sent, or accepted and pending at the bank.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [transaction, accountName]
+                        properties:
+                          transaction: { $ref: '#/components/schemas/Transaction' }
+                          accountName:
+                            type: string
+                            description: |
+                              The name the bank returned, as the transfer was actually sent.
+                              Show it on the receipt.
+        '400': { description: '`IDEMPOTENCY_KEY_REQUIRED` — the header is mandatory here.' }
+        '402': { description: '`INSUFFICIENT_BALANCE`.' }
+        '403': { description: '`PIN_INVALID`, `ACCOUNT_FROZEN` or `KYC_TIER_INSUFFICIENT`.' }
+        '409': { description: '`QUOTE_EXPIRED`, `QUOTE_ALREADY_USED` or `LIMIT_EXCEEDED`.' }
+        '422':
+          description: |
+            `VALIDATION_ERROR` — the bank does not recognise that account. Note this is a
+            `422`, not a `400`, and it arrives before any money moves.
+        '423': { description: '`PIN_LOCKED`.' }
+
+  # -- Cards ----------------------------------------------------------------
+  #
+  # A virtual card has never required, and does not require, any KYC tier — a Tier 0
+  # customer can hold one. What it does require is Bitnob's own cardholder intake, tracked
+  # by `eligibility`/`cardholder` below; that is a separate axis from `kycTier`, which sets
+  # limits only. See the client integration guide for the full explanation.
+
+  /api/v1/cards/eligibility:
+    get:
+      tags: [Cards]
+      summary: Whether a card can be requested right now
+      description: |
+        Cheap and side-effect free — safe to call every time the card screen opens, and
+        the thing to call before rendering anything else on it. Answers whether Bitnob's
+        cardholder intake is complete, never whether a KYC tier has been reached.
+      responses:
+        '200':
+          description: The eligibility state.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/CardEligibility' }
+
+  /api/v1/cards/cardholder:
+    put:
+      tags: [Cards]
+      summary: Save cardholder details for the card provider
+      description: |
+        Collects whatever `GET /cards/eligibility` listed as missing. Every field is
+        optional, so send only what was just collected. A `PUT` of the same values changes
+        nothing, so it is safe to retry. `idType` and `idNumber` must travel together — one
+        without the other is `400 VALIDATION_ERROR` with `context.field` naming the absent
+        half.
+
+        Grants no KYC tier and requires none. Encrypted at rest with AES-256-GCM. A
+        cardholder BVN typed here is deliberately *not* treated as a verified BVN: it does
+        not populate the uniqueness index and does not earn a permanent account number.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dateOfBirth: { type: string, format: date }
+                address: { type: string, maxLength: 500 }
+                idType: { type: string, enum: [NIN, BVN, PASSPORT, DRIVERS_LICENSE, VOTERS_CARD] }
+                idNumber:
+                  type: string
+                  description: |
+                    11 digits for `NIN`/`BVN`; 5–32 alphanumeric characters (hyphens
+                    allowed) for the rest.
+      responses:
+        '200':
+          description: Saved. Same shape as `GET /cards/eligibility`, already updated.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/CardEligibility' }
+        '400':
+          description: '`VALIDATION_ERROR` — `idType`/`idNumber` sent alone; `context.field` names the absent half.'
+        '429': { description: '`RATE_LIMITED` — 10 per hour per user.' }
+
+  /api/v1/cards:
+    get:
+      tags: [Cards]
+      summary: List cards
+      responses:
+        '200':
+          description: |
+            The customer's cards. Contains the last four digits and nothing else about the
+            number — see `/cards/{cardId}/details`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          cards:
+                            type: array
+                            items: { $ref: '#/components/schemas/Card' }
+    post:
+      tags: [Cards]
+      summary: Issue a card
+      description: |
+        Issues the card and funds it with `usdAmount` in one operation. Requires **no KYC
+        tier** — a Tier 0 customer can hold a card. What it does require is Bitnob's own
+        cardholder intake; see `GET /cards/eligibility`.
+
+        The one-off creation fee is non-refundable — which is only defensible because a
+        failed issuance costs the customer nothing at all: if the provider does not return
+        a card, the entire hold including the creation fee is released.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pin, usdAmount]
+              properties:
+                pin: { type: string, pattern: '^\d{4,6}$' }
+                usdAmount: { type: integer, description: Opening balance in US cents. }
+      responses:
+        '201':
+          description: Issued and funded.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Card' }
+        '402': { description: '`INSUFFICIENT_BALANCE`.' }
+        '422':
+          description: |
+            `CARD_CUSTOMER_NOT_REGISTERED` — the cardholder intake is incomplete.
+            `context.missing[]` is the same list `GET /cards/eligibility` returns.
+        '423': { description: '`PIN_LOCKED`.' }
+        '429':
+          description: |
+            `LIMIT_EXCEEDED` — above the tier's ceiling. `context.scope` is
+            `PER_TRANSACTION`, `DAILY` or `MONTHLY`; `context.limit` and `context.tier` are
+            there for the copy. This is the one place a KYC tier legitimately appears in
+            card copy — as the remedy, never as a gate.
+        '502': { description: '`PROVIDER_ERROR` — Bitnob refused or failed. Nothing is charged.' }
+        '503': { description: '`SERVICE_UNAVAILABLE` — no live FX rate.' }
+
+  /api/v1/cards/quotes:
+    post:
+      tags: [Cards]
+      summary: Price a card funding
+      description: |
+        Returns the naira cost **itemised**: the base cost of the dollars, the FX spread,
+        and the fee, each separately. The spread is never hidden inside the rate.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [usdAmount]
+              properties:
+                usdAmount: { type: integer }
+      responses:
+        '200':
+          description: The breakdown.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/CardFundingQuote' }
+        '503': { description: No live FX rate; conversion is unavailable. }
+
+  /api/v1/cards/{cardId}/fund:
+    post:
+      tags: [Cards]
+      summary: Add money to a card
+      parameters:
+        - $ref: '#/components/parameters/CardId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pin, usdAmount]
+              properties:
+                pin: { type: string, pattern: '^\d{4,6}$' }
+                usdAmount: { type: integer, description: US cents to add. }
+      responses:
+        '200':
+          description: Funded. Returns the card with its updated balance.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Card' }
+        '400': { description: '`IDEMPOTENCY_KEY_REQUIRED` — the header is mandatory here.' }
+        '402': { description: '`INSUFFICIENT_BALANCE`.' }
+        '409': { description: '`CARD_NOT_ACTIVE` — the card is frozen or closed.' }
+
+  /api/v1/cards/{cardId}/details:
+    get:
+      tags: [Cards]
+      summary: Reveal the full card number
+      description: |
+        Fetched from the provider on demand and returned **once**. The PAN, CVV and expiry
+        are never stored in this system and never appear in a log — there is deliberately
+        no persistence path for them.
+
+        Display them and discard them. Do not cache the response, do not write it to
+        local storage, and do not put it in an analytics event.
+
+        Rate limited to ten an hour: repeated reveals are how a compromised session
+        harvests card numbers.
+      parameters:
+        - $ref: '#/components/parameters/CardId'
+      responses:
+        '200':
+          description: The full card details. Handle once, then discard.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/CardSecrets' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/cards/{cardId}/freeze:
+    post:
+      tags: [Cards]
+      summary: Freeze a card
+      description: |
+        Reversible. The first thing to offer a customer who suspects fraud.
+
+        No PIN and no idempotency key — freezing is safe to repeat and must not be gated
+        behind a credential the customer may be panicking to remember.
+      parameters: [{ $ref: '#/components/parameters/CardId' }]
+      responses:
+        '200':
+          description: Frozen.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Card' }
+        '404': { description: 'No such card — another customer''s card is a 404, never a 403.' }
+
+  /api/v1/cards/{cardId}/unfreeze:
+    post:
+      tags: [Cards]
+      summary: Unfreeze a card
+      parameters: [{ $ref: '#/components/parameters/CardId' }]
+      responses:
+        '200':
+          description: Active again.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Card' }
+        '409': { description: '`CARD_NOT_ACTIVE` — that card is not frozen.' }
+
+  /api/v1/cards/{cardId}/terminate:
+    post:
+      tags: [Cards]
+      summary: Close a card
+      description: |
+        Irreversible. The remaining balance is swept back to the NGN wallet at the live
+        rate, less the closing fee. A closed card cannot be reopened; a replacement is a
+        new card with a new number.
+      parameters:
+        - $ref: '#/components/parameters/CardId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pin]
+              properties:
+                pin: { type: string, pattern: '^\d{4,6}$' }
+      responses:
+        '200':
+          description: Closed, with the amount returned to the wallet.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        required: [card, refundedNgn]
+                        properties:
+                          card: { $ref: '#/components/schemas/Card' }
+                          refundedNgn:
+                            type: integer
+                            description: |
+                              Kobo swept back to the NGN wallet, net of the closing fee.
+                              Zero when the card had no balance left.
+        '409': { description: '`CARD_NOT_ACTIVE` — already closed.' }
+
+  /api/v1/cards/{cardId}/transactions:
+    get:
+      tags: [Cards]
+      summary: Card spend
+      description: |
+        Mirrored from the provider. These are card-network authorisations, which do not
+        move money in this system's ledger — the ledger moves only when funds cross between
+        the wallet and the card.
+      parameters: [{ $ref: '#/components/parameters/CardId' }]
+      responses:
+        '200':
+          description: Recent card transactions, newest first. Up to 50.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          transactions:
+                            type: array
+                            items:
+                              type: object
+                              required: [reference, amount, description, status, occurredAt]
+                              properties:
+                                reference:
+                                  type: string
+                                  description: The provider's reference, not one of ours.
+                                amount: { type: integer, description: US cents. }
+                                description: { type: string }
+                                status: { type: string }
+                                occurredAt: { type: string, format: date-time }
+
+  # -- Webhooks -------------------------------------------------------------
+
+  /api/v1/webhooks/{provider}:
+    post:
+      tags: [Webhooks]
+      summary: Provider callback
+      description: |
+        Not called by clients. Documented so the contract is visible.
+
+        Every event is signature-verified against the **raw request body** before it is
+        parsed, and stored before it is processed. Nothing acts on a value taken from the
+        payload: a handler reads only the *identifier* out of an event and then asks the
+        provider what actually happened. A forged event therefore cannot move money even if
+        it somehow passed verification.
+
+        Always answered `200` once the event is stored — a provider that gets a `500`
+        retries for hours, and the event is already safely recorded.
+      security: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema: { type: string, enum: [flutterwave, bitnob, vtpass] }
+      responses:
+        '200': { description: Received and stored. }
+        '401': { description: The signature did not verify. }
+
+  # -- Admin ----------------------------------------------------------------
+
+  /api/v1/admin/reports/revenue:
+    get:
+      tags: [Admin]
+      summary: Revenue by source
+      description: |
+        Aggregated from ledger entries at read time. There is no stored revenue total
+        anywhere in this system, so a report cannot disagree with the books.
+
+        Split by account — margin on bills, explicit fees, and FX spread are three
+        different questions responding to three different levers.
+
+        Dates are **Lagos** dates.
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date } }
+        - { name: currency, in: query, schema: { $ref: '#/components/schemas/Currency' } }
+      responses:
+        '200': { description: Revenue rows and their total. }
+
+  /api/v1/admin/reports/trial-balance:
+    get:
+      tags: [Admin]
+      summary: Trial balance
+      description: |
+        Every account and whether the whole thing adds up. `balanced` is the single most
+        important number in the console: there is no acceptable small drift, and everything
+        downstream of the ledger is suspect until a non-zero difference is explained.
+      parameters:
+        - { name: currency, in: query, schema: { $ref: '#/components/schemas/Currency' } }
+      responses:
+        '200': { description: Rows, plus `balanced` and `difference`. }
+
+  /api/v1/admin/reports/export/transactions:
+    get:
+      tags: [Admin]
+      summary: Export transactions as CSV
+      description: |
+        A separate permission from reading a report: a CSV leaves the building in a way a
+        dashboard does not.
+
+        **Cost price is not in the export.** It is internal, and a CSV is the artefact most
+        likely to be forwarded outside the company.
+
+        Fields beginning `=`, `+`, `-` or `@` are prefixed with an apostrophe, because
+        otherwise a spreadsheet executes them as formulas.
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: A CSV download.
+          content:
+            text/csv:
+              schema: { type: string }
+
+  /api/v1/admin/approvals:
+    get:
+      tags: [Admin]
+      summary: The approvals queue
+      description: Everything still actionable, oldest first — the order it should be worked.
+      responses:
+        '200': { description: Pending requests and the registered action names. }
+    post:
+      tags: [Admin]
+      summary: Propose an action for approval
+      description: |
+        Maker-checker. Proposing records the intent and does nothing else; the action runs
+        only when a **different** administrator approves it.
+
+        The payload is redacted before it is stored — an approvals queue is read by more
+        people than the action itself.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, payload, summary, reason]
+              properties:
+                action:
+                  type: string
+                  enum: [wallet.credit, wallet.debit, transaction.reverse]
+                payload: { type: object }
+                summary: { type: string, maxLength: 500 }
+                reason: { type: string, maxLength: 1000 }
+      responses:
+        '201': { description: Proposed. }
+        '400': { description: Unknown action, or the payload failed the action's validation. }
+
+  /api/v1/admin/approvals/{approvalId}/approve:
+    post:
+      tags: [Admin]
+      summary: Approve and execute
+      description: |
+        **You cannot approve a request you made yourself.** Without that, anyone holding
+        both permissions proposes and approves in two clicks and the control is decoration.
+
+        Execution happens exactly once: the status transition is conditional, so two
+        checkers clicking at the same moment produce one execution.
+      parameters:
+        - name: approvalId
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ObjectId' }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string, maxLength: 1000 }
+      responses:
+        '200': { description: Approved and carried out. }
+        '403': { description: You proposed this one. }
+        '409': { description: Already resolved, or expired. }
+
+  /api/v1/admin/fx/rates:
+    get:
+      tags: [Admin]
+      summary: List FX rates
+      responses:
+        '200': { description: Active rates, or all of them. }
+    post:
+      tags: [Admin]
+      summary: Publish an FX rate
+      description: |
+        The rate is an **integer fraction**, never a decimal: 1 USD = 1,650.4375 NGN is
+        sent as `numerator: 16504375, denominator: 10000`. A float cannot hold that value
+        exactly, and an FX conversion multiplies a large amount by it — the error lands in
+        kobo, on every card funding.
+
+        The spread lives on the rate rather than in settings, so a rate refresh cannot
+        silently drop it and the spread that applied to any past conversion stays
+        recoverable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [baseCurrency, quoteCurrency, numerator, denominator, spreadBps, source, reason]
+              properties:
+                baseCurrency: { $ref: '#/components/schemas/Currency' }
+                quoteCurrency: { $ref: '#/components/schemas/Currency' }
+                numerator: { type: integer, minimum: 1 }
+                denominator: { type: integer, minimum: 1 }
+                spreadBps: { type: integer, minimum: 0, description: Basis points. }
+                source: { type: string }
+                ttlMinutes: { type: integer, maximum: 1440 }
+                reason: { type: string }
+      responses:
+        '201': { description: Published; it applies from now on. }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        `Authorization: Bearer <accessToken>`.
+
+        Access tokens are short-lived RS256 JWTs. Do not parse the token for authorisation
+        decisions — the server is the only authority on what a token may do.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 255
+        pattern: '^[A-Za-z0-9_-]+$'
+      description: |
+        **Mandatory on every endpoint that references this parameter.** Omitting it is a
+        `400 IDEMPOTENCY_KEY_REQUIRED` — the request is rejected before anything moves.
+
+        Retry the *same* key after a network failure and the original outcome is replayed
+        rather than the payment being made twice. Generate a fresh key per distinct
+        intent, never per retry.
+
+        A UUID is a fine choice but not a requirement: any 16–255 characters of letters,
+        digits, hyphens or underscores is accepted.
+
+        Two further outcomes to handle:
+
+        - `409 IDEMPOTENCY_KEY_REUSED` — the same key arrived with a *different* body. The
+          key is bound to a request fingerprint, so reusing one across distinct payments is
+          refused rather than replaying the wrong result.
+        - `409 IDEMPOTENT_REQUEST_IN_PROGRESS` — the first request with this key is still
+          running. Retry the same key after a moment; `Retry-After` says how long.
+
+    CardId:
+      name: cardId
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/ObjectId' }
+
+    DeviceFingerprint:
+      name: X-Device-Fingerprint
+      in: header
+      required: false
+      schema: { type: string }
+      description: |
+        A stable per-installation identifier. Stored hashed, never in the clear, and used
+        only to tell a familiar device from a new one — which is what drives
+        `requiresDeviceVerification` and the new-device audit signal.
+
+        Send the same value for the life of the installation. Deriving it from the user
+        agent or anything that changes on an OS update would mark every login as a new
+        device and train customers to ignore the warning. Omitting it is supported; you
+        simply always get `requiresDeviceVerification: false` from login.
+
+    DeviceName:
+      name: X-Device-Name
+      in: header
+      required: false
+      schema: { type: string }
+      description: A human label for the device list, e.g. `Pixel 8`.
+
+    DevicePlatform:
+      name: X-Device-Platform
+      in: header
+      required: false
+      schema: { type: string }
+      description: e.g. `android`, `ios`.
+
+  responses:
+    Unauthorised:
+      description: Missing, malformed or expired token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    RateLimited:
+      description: Too many requests.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds to wait.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  schemas:
+    ObjectId:
+      type: string
+      pattern: '^[0-9a-fA-F]{24}$'
+      examples: ['66a1f2c3d4e5f60718293a4b']
+
+    Currency:
+      type: string
+      enum: [NGN, USD]
+
+    Money:
+      type: object
+      description: |
+        **Always minor units.** `{ "amount": 15000, "currency": "NGN" }` is one hundred and
+        fifty naira. Never a bare number, so a client cannot mistake kobo for naira.
+      required: [amount, currency]
+      properties:
+        amount: { type: integer }
+        currency: { $ref: '#/components/schemas/Currency' }
+
+    ResponseMeta:
+      type: object
+      properties:
+        requestId:
+          type: string
+          description: Quote this in a support ticket; it appears in every log line for the request.
+
+    SuccessEnvelope:
+      type: object
+      required: [success, message, data, meta]
+      properties:
+        success: { type: boolean, const: true }
+        message: { type: string }
+        data: {}
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    ErrorEnvelope:
+      type: object
+      required: [success, message, code, errors, meta]
+      properties:
+        success: { type: boolean, const: false }
+        message:
+          type: string
+          description: Safe to show a customer. Never contains internal detail.
+        code:
+          type: string
+          description: The stable identifier to branch on. Prefer this over the message.
+          examples: [INSUFFICIENT_BALANCE, PIN_LOCKED, QUOTE_EXPIRED, CARD_NOT_ACTIVE]
+        errors:
+          type: array
+          description: Populated for validation failures only.
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              message: { type: string }
+        context:
+          type: object
+          description: |
+            Error-specific detail beyond `code`/`message`, present on some errors and
+            absent on most. Shape depends on `code`: `missing` (string array) on
+            `CARD_CUSTOMER_NOT_REGISTERED`; `scope`, `limit` and `tier` on
+            `LIMIT_EXCEEDED`; `field` on a paired-value `VALIDATION_ERROR` such as
+            `idType`/`idNumber` arriving alone.
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    AuthSession:
+      type: object
+      properties:
+        user: { $ref: '#/components/schemas/Profile' }
+        accessToken: { type: string }
+        refreshToken:
+          type: string
+          description: Rotates on every use. Store it in the OS keychain, never in local storage.
+        expiresIn: { type: integer, description: Seconds until the access token expires. }
+        requiresDeviceVerification:
+          type: boolean
+          description: |
+            **Advisory only — it gates nothing.** True when this login came from a device
+            fingerprint we have not seen before for this user, which the client sends as
+            the `X-Device-Fingerprint` header. The session returned alongside it is fully
+            valid either way: nothing on the server refuses a request because the flag was
+            true, and there is no endpoint to clear it.
+
+            It is `true` after every `POST /auth/register` (a first device is by
+            definition new), `true` on a login from an unrecognised fingerprint, `false`
+            on a login from a known one, and always `false` on `POST /auth/refresh`,
+            which does not carry a device signal.
+
+            A client that sends no `X-Device-Fingerprint` header at all gets `false` from
+            login, because there is nothing to recognise. Use it to show a "new device"
+            notice or prompt for a step-up you implement yourself; do not block on it.
+
+    Profile:
+      type: object
+      description: An explicit whitelist. No hashes, no encrypted fields, no BVN or NIN.
+      properties:
+        id: { $ref: '#/components/schemas/ObjectId' }
+        email: { type: string, format: email }
+        phone: { type: string }
+        firstName: { type: string }
+        lastName: { type: string }
+        status: { type: string, enum: [PENDING_VERIFICATION, ACTIVE, SUSPENDED, CLOSED] }
+        kycTier: { type: string, enum: [TIER_0, TIER_1, TIER_2, TIER_3] }
+        emailVerified: { type: boolean }
+        phoneVerified: { type: boolean }
+        hasPin: { type: boolean }
+        twoFactorEnabled: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    Wallet:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/ObjectId' }
+        currency: { $ref: '#/components/schemas/Currency' }
+        balance: { $ref: '#/components/schemas/Money' }
+        heldBalance:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: Reserved against transactions in flight.
+        availableBalance:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: |
+            `balance - heldBalance`. **This is the figure to show the customer** and the
+            one every spend is checked against.
+        status: { type: string, enum: [ACTIVE, PND, FROZEN, CLOSED] }
+
+    TransactionStatus:
+      type: string
+      enum: [INITIATED, PROCESSING, PENDING_PROVIDER, SUCCESS, FAILED, REVERSED, REQUIRES_MANUAL_REVIEW]
+      description: |
+        `PENDING_PROVIDER` is **not** a failure — the provider accepted it but has not
+        reported a terminal outcome. It is being requeried automatically. Treating it as
+        failed is how you refund a customer for airtime they already received.
+
+    Transaction:
+      type: object
+      description: |
+        **Amounts here are bare integers in minor units, not `Money` objects.** The
+        currency is carried once, in the sibling `currency` field, rather than repeated on
+        every amount. Wallet balances do use `Money`; a transaction does not. Read
+        `currency` first and apply it to all five amount fields.
+      required:
+        [id, reference, type, status, currency, amount, fees, feeTotal, totalDebit, netAmount, createdAt]
+      properties:
+        id: { $ref: '#/components/schemas/ObjectId' }
+        reference:
+          type: string
+          description: The customer-facing identifier. Show this on receipts.
+        type:
+          type: string
+          description: |
+            `BILL_AIRTIME`, `BILL_DATA`, `BILL_ELECTRICITY`, `BILL_CABLE`, `DEPOSIT`,
+            `WITHDRAWAL`, `CARD_FUNDING`, `CARD_CREATION`, `CARD_WITHDRAWAL`.
+        status: { $ref: '#/components/schemas/TransactionStatus' }
+        currency: { $ref: '#/components/schemas/Currency' }
+        amount: { type: integer, description: Minor units. The face value of the purchase. }
+        fees:
+          type: array
+          items:
+            type: object
+            required: [code, label, amount]
+            properties:
+              code: { type: string }
+              label: { type: string, description: Safe to show the customer. }
+              amount: { type: integer, description: Minor units. }
+        feeTotal: { type: integer }
+        totalDebit:
+          type: integer
+          description: What actually left the wallet. Minor units.
+        netAmount:
+          type: integer
+          description: What the beneficiary received. Minor units.
+        beneficiary: { type: [string, 'null'] }
+        beneficiaryName: { type: [string, 'null'] }
+        failureReason:
+          type: [string, 'null']
+          description: Populated on `FAILED`. Safe to show the customer.
+        createdAt: { type: string, format: date-time }
+        completedAt: { type: [string, 'null'], format: date-time }
+
+    Quote:
+      type: object
+      description: |
+        As with `Transaction`, amounts are **bare integers in minor units** and the
+        currency is carried once alongside them.
+
+        The identifier is `reference`, and it is what you send back as `quoteReference`
+        when you pay. There is no `quoteId` field.
+      required:
+        [reference, amount, currency, fees, feeTotal, totalDebit, netAmount, expiresAt, expiresInSeconds]
+      properties:
+        reference:
+          type: string
+          description: |
+            Signed and single-use. Send it as `quoteReference` on the matching pay,
+            withdraw or fund call. Consuming it twice is `QUOTE_ALREADY_USED`.
+        amount: { type: integer, description: Minor units. }
+        currency: { $ref: '#/components/schemas/Currency' }
+        fees:
+          type: array
+          description: |
+            Only fees the customer actually bears — a merchant-borne fee is omitted
+            entirely rather than listed as zero.
+          items:
+            type: object
+            required: [code, label, amount, deductionMode]
+            properties:
+              code: { type: string }
+              label: { type: string, description: Safe to show the customer. }
+              amount: { type: integer, description: Minor units. }
+              deductionMode:
+                type: string
+                enum: [ON_TOP, INCLUSIVE]
+                description: |
+                  `ON_TOP` — added to `amount`, so `totalDebit > amount` (withdrawals).
+                  `INCLUSIVE` — taken out of `amount`, so `netAmount < amount` (deposits).
+        feeTotal: { type: integer }
+        totalDebit:
+          type: integer
+          description: |
+            **The number to show the customer before they confirm.** What leaves the
+            wallet, fees included.
+        netAmount: { type: integer, description: What the beneficiary receives. }
+        expiresAt:
+          type: string
+          format: date-time
+          description: Short-lived. Re-quote rather than paying against a stale one.
+        expiresInSeconds:
+          type: integer
+          description: |
+            Seconds remaining at the moment the response was built. Drive the countdown
+            from this rather than from the clock difference against `expiresAt`, which
+            depends on the device clock being right.
+
+    LimitUsage:
+      type: object
+      properties:
+        dailySpent: { type: integer }
+        monthlySpent: { type: integer }
+        dailyRemaining: { type: [integer, 'null'], description: Null means no limit. }
+        monthlyRemaining: { type: [integer, 'null'] }
+        limits:
+          type: object
+          properties:
+            maxPerTransaction: { type: [integer, 'null'] }
+            maxDaily: { type: [integer, 'null'] }
+            maxMonthly: { type: [integer, 'null'] }
+            maxBalance: { type: [integer, 'null'] }
+
+    CardEligibility:
+      type: object
+      description: |
+        Returned by `GET /cards/eligibility` and, already updated, by
+        `PUT /cards/cardholder` — same shape, so a save can branch in one round trip.
+
+        This is Bitnob's own cardholder intake, not a KYC tier check: `eligible: true` is
+        reachable at Tier 0. `missing[]` can only ever contain the four fields listed below
+        — name, email and phone are mandatory at registration and never appear here.
+      required: [eligible, missing, idType, idSource, updatedAt]
+      properties:
+        eligible: { type: boolean, description: True when a card can be requested right now. }
+        missing:
+          type: array
+          description: Field names still to collect, in the order to collect them. Empty when `eligible`.
+          items: { type: string, enum: [dateOfBirth, address, idType, idNumber] }
+        idType:
+          type: [string, 'null']
+          enum: [NIN, BVN, PASSPORT, DRIVERS_LICENSE, VOTERS_CARD, null]
+          description: |
+            The document on file, for label copy ("NIN on file"). The number itself is
+            never returned by any endpoint.
+        idSource:
+          type: [string, 'null']
+          enum: [CARDHOLDER, KYC_NIN, null]
+          description: |
+            `CARDHOLDER` — typed on this form. `KYC_NIN` — reused from an approved Tier 2
+            submission; nothing to re-collect.
+        updatedAt: { type: [string, 'null'], format: date-time }
+
+    Card:
+      type: object
+      description: |
+        Note what is absent: there is no field for the card number, the CVV or the expiry,
+        because none of them is stored. Only the last four digits are kept.
+      properties:
+        id: { $ref: '#/components/schemas/ObjectId' }
+        lastFour: { type: string, maxLength: 4 }
+        brand: { type: string }
+        currency: { type: string, const: USD }
+        status: { type: string, enum: [PENDING, ACTIVE, FROZEN, TERMINATED] }
+        balance: { type: integer, description: US cents, as last reported by the provider. }
+        createdAt: { type: string, format: date-time }
+
+    CardSecrets:
+      type: object
+      description: |
+        Returned **once**, from a live provider call. Never stored by this API, never
+        logged. Display and discard — do not cache it anywhere.
+      properties:
+        pan: { type: string }
+        cvv: { type: string }
+        expiryMonth: { type: string }
+        expiryYear: { type: string }
+        cardHolderName: { type: string }
+
+    CardFundingQuote:
+      type: object
+      description: |
+        The naira cost, itemised. Base cost, spread and fee are separate numbers because
+        they are separate things — the spread is our margin on the rate and is never baked
+        into it.
+      properties:
+        usdAmount: { type: integer, description: US cents being loaded. }
+        ngnBaseCost: { type: integer, description: What the dollars cost at the base rate. }
+        ngnSpread: { type: integer, description: The FX margin. }
+        ngnFundingFee: { type: integer }
+        ngnCreationFee: { type: integer, description: One-off; zero on a top-up. }
+        ngnFee: { type: integer }
+        ngnTotal: { type: integer, description: The total debit, in kobo. }
+        effectiveRate: { type: number, description: For display only. Never use it for arithmetic. }
+        fxRateId:
+          allOf: [{ $ref: '#/components/schemas/ObjectId' }]
+          description: The rate snapshot this quote was priced against. Internal; echo it nowhere.
+        feeLines:
+          type: array
+          description: |
+            The fee rules that produced `ngnFee`, snapshotted **in USD as charged**. Present
+            for auditability; `ngnFundingFee` and `ngnCreationFee` are what to display.
+          items:
+            type: object
+            properties:
+              code: { type: string }
+              label: { type: string }
+              amount: { $ref: '#/components/schemas/Money' }
+              ruleId: { $ref: '#/components/schemas/ObjectId' }
+              ruleVersion: { type: integer }
+              bearer: { type: string, enum: [CUSTOMER, MERCHANT] }
+
+    VirtualAccount:
+      type: object
+      description: |
+        A permanent account number, allocated by Flutterwave against a verified BVN.
+        Transfers into it credit the customer's NGN wallet automatically, net of an
+        INCLUSIVE deposit fee.
+
+        `accountNumber` and `bankName` are null while `status` is `PENDING` — Flutterwave
+        accepted the BVN but has not finished allocating a number yet, which normally
+        clears within a minute. `accountName` is always present; it comes from the
+        customer's own profile, not from the provider.
+      required: [accountNumber, bankName, accountName, status]
+      properties:
+        accountNumber: { type: string, nullable: true }
+        bankName: { type: string, nullable: true }
+        accountName: { type: string }
+        status:
+          type: string
+          enum: [PENDING, ACTIVE, CLOSED]
+
+    TopupSession:
+      type: object
+      required: [checkoutUrl, reference]
+      properties:
+        checkoutUrl: { type: string, description: 'Open in a browser tab or webview.' }
+        reference: { type: string, example: 'TOPUP-8F3K2M9QW1XZ' }
+
+    TopupConfirmResult:
+      type: object
+      required: [credited, reference]
+      properties:
+        credited: { type: boolean }
+        reference:
+          type: string
+          nullable: true
+          description: 'The credited transaction''s own reference. Null while `credited` is false.'
